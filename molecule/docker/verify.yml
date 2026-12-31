@@ -1,0 +1,206 @@
+---
+# Verify sa-watchman: prebuilt version pin, service liveness, and the GOLD
+# round-trip: watch a test dir, create a uniquely-named file AFTER the watch
+# is live, and query with the pre-create clock — only a genuinely working
+# watcher can report the new file. Then restart the service and prove the
+# watch state is re-established from the statefile (query still works,
+# --no-spawn --no-local forbids the client's silent self-spawn fallback, so
+# every assertion here is answered by the real service instance; the client
+# selects the socket with --unix-listener-path (the WATCHMAN_SOCK env var is
+# NOT honored by this watchman build — verified live on the matrix)).
+- name: Verify sa-watchman installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    # verify is a separate play — role defaults are NOT loaded here
+    # (sa-redis verify-var-precedence lesson), hence the default.
+    verify_watchman_version: "{{ watchman_binary_version | default('20261226.174613.0') }}"
+    verify_watchman_bin: /usr/local/bin/watchman
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Stat installed binaries and unit
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ verify_watchman_bin }}"
+        - /usr/local/bin/watchmanctl
+        - /etc/systemd/system/watchman.service
+      register: verify_stat
+
+    - name: Verify | Assert layout present and executable
+      ansible.builtin.assert:
+        that:
+          - verify_stat.results[0].stat.exists
+          - verify_stat.results[0].stat.executable
+          - verify_stat.results[1].stat.exists
+          - verify_stat.results[2].stat.exists
+        fail_msg: "watchman layout incomplete: {{ verify_stat.results | map(attribute='item') | list }}"
+        success_msg: "watchman binary, watchmanctl and systemd unit all present"
+
+    - name: Verify | Collect service facts
+      ansible.builtin.service_facts:
+
+    - name: Verify | Assert watchman service active and enabled
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services['watchman.service'].state == 'running'
+          - ansible_facts.services['watchman.service'].status == 'enabled'
+        fail_msg: "watchman.service not running/enabled: {{ ansible_facts.services['watchman.service'] }}"
+        success_msg: "watchman.service running and enabled"
+
+    - name: Verify | Report observed watchman version
+      ansible.builtin.command: "{{ verify_watchman_bin }} --version"
+      changed_when: false
+      register: verify_wm_version
+
+    - name: Verify | Assert binary version matches the pinned release
+      ansible.builtin.assert:
+        that:
+          - verify_wm_version.stdout | trim == verify_watchman_version
+        fail_msg: "watchman {{ verify_wm_version.stdout | trim }} != pinned {{ verify_watchman_version }}"
+        success_msg: "watchman {{ verify_wm_version.stdout | trim }} == pinned {{ verify_watchman_version }}"
+
+    # --- GOLD: the watcher actually records filesystem events ---
+    - name: Verify | Generate unique gold payload
+      ansible.builtin.set_fact:
+        verify_gold_dir: "/opt/watchman-gold-{{ inventory_hostname }}"
+        verify_gold_name: "gold-{{ 100000 | random }}.txt"
+        verify_gold_payload: "sa-watchman-gold-{{ inventory_hostname }}-{{ ansible_date_time.iso8601 }}"
+
+    - name: Verify | Create gold watch dir
+      ansible.builtin.file:
+        path: "{{ verify_gold_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Verify | GOLD watch-project the gold dir (live service only)
+      ansible.builtin.command:
+        argv:
+          - "{{ verify_watchman_bin }}"
+          - --no-spawn
+          - --no-local
+          - --unix-listener-path=/run/watchman/watchman.sock
+          - watch-project
+          - "{{ verify_gold_dir }}"
+      changed_when: false
+      register: verify_watch_project
+
+    - name: Verify | GOLD take clock BEFORE the file exists
+      ansible.builtin.command:
+        argv:
+          - "{{ verify_watchman_bin }}"
+          - --no-spawn
+          - --no-local
+          - --unix-listener-path=/run/watchman/watchman.sock
+          - clock
+          - "{{ verify_gold_dir }}"
+      changed_when: false
+      register: verify_clock
+
+    - name: Verify | GOLD create the watched file with known content
+      ansible.builtin.copy:
+        content: "{{ verify_gold_payload }}"
+        dest: "{{ verify_gold_dir }}/{{ verify_gold_name }}"
+        mode: "0644"
+
+    - name: Verify | GOLD query since the pre-create clock (watcher must report the new file)
+      ansible.builtin.command:
+        argv:
+          - "{{ verify_watchman_bin }}"
+          - --no-spawn
+          - --no-local
+          - --unix-listener-path=/run/watchman/watchman.sock
+          - query
+          - "{{ verify_gold_dir }}"
+          - '["since", "{{ (verify_clock.stdout | from_json).clock }}", "name"]'
+      changed_when: false
+      register: verify_query
+      until: >-
+        (verify_query.stdout | from_json).files
+        | selectattr('name', 'equalto', verify_gold_name) | list | length > 0
+      retries: 15
+      delay: 1
+
+    - name: Verify | GOLD assert watched file content matches control-side payload
+      ansible.builtin.slurp:
+        src: "{{ verify_gold_dir }}/{{ verify_gold_name }}"
+      register: verify_slurp
+
+    - name: Verify | Assert gold content round-trip
+      ansible.builtin.assert:
+        that:
+          - verify_slurp.content | b64decode == verify_gold_payload
+        fail_msg: "watched file content drifted from the control-side payload"
+        success_msg: "GOLD ok: watcher reported {{ verify_gold_name }} since the pre-create clock; content matches"
+
+    # --- Restart survival: state persists / re-establishes from the statefile ---
+    - name: Verify | Restart watchman service
+      ansible.builtin.systemd:
+        name: watchman
+        state: restarted
+
+    - name: Verify | Wait for the service socket to return
+      ansible.builtin.wait_for:
+        path: /run/watchman/watchman.sock
+        state: present
+        timeout: 30
+
+    - name: Verify | GOLD watch-list after restart (state re-established from statefile)
+      ansible.builtin.command:
+        argv:
+          - "{{ verify_watchman_bin }}"
+          - --no-spawn
+          - --no-local
+          - --unix-listener-path=/run/watchman/watchman.sock
+          - watch-list
+      changed_when: false
+      register: verify_watch_list
+
+    - name: Verify | Assert the gold watch survived the restart
+      ansible.builtin.assert:
+        that:
+          - (verify_watch_list.stdout | from_json).roots is contains(verify_gold_dir)
+        fail_msg: "gold watch {{ verify_gold_dir }} was not re-established after service restart; roots: {{ verify_watch_list.stdout }}"
+        success_msg: "watch state survived service restart"
+
+    - name: Verify | GOLD query again after restart (live service only)
+      ansible.builtin.command:
+        argv:
+          - "{{ verify_watchman_bin }}"
+          - --no-spawn
+          - --no-local
+          - --unix-listener-path=/run/watchman/watchman.sock
+          - query
+          - "{{ verify_gold_dir }}"
+          - '["name"]'
+      changed_when: false
+      register: verify_query_after
+
+    - name: Verify | Assert query still answers after restart
+      ansible.builtin.assert:
+        that:
+          - (verify_query_after.stdout | from_json).files
+            | selectattr('name', 'equalto', verify_gold_name) | list | length > 0
+        fail_msg: "query stopped answering correctly after service restart"
+        success_msg: "query after restart still reports {{ verify_gold_name }} — full round-trip proven"
+
+    - name: Verify | Clean up gold watch (stops the watch before teardown)
+      ansible.builtin.command:
+        argv:
+          - "{{ verify_watchman_bin }}"
+          - --no-spawn
+          - --no-local
+          - --unix-listener-path=/run/watchman/watchman.sock
+          - watch-del
+          - "{{ verify_gold_dir }}"
+      changed_when: false
+      failed_when: false
+
+    - name: Verify | Remove gold dir
+      ansible.builtin.file:
+        path: "{{ verify_gold_dir }}"
+        state: absent
