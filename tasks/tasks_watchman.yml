@@ -1,69 +1,90 @@
 ---
-  - name: Watchman | Check if is present
-    command: test -x /usr/local/bin/watchman
-    ignore_errors: yes
-    register: watchman_present
-    tags:
-        -watchman
+# Watchman install flow, modernized from the legacy source build
+# (autogen.sh / configure / make of the 2018-era 4.9.0 tree). Upstream now
+# ships checksummed prebuilt .deb/.rpm assets per release; building from
+# source would require compiling Meta's folly/fbthrift stack (upstream CI
+# reserves 180 minutes on ubuntu-24.04 runners) — see README
+# "Supported platforms". The legacy "install build deps + tarball + make
+# install" flow is therefore replaced wholesale, not silently dropped.
+- name: Watchman | Detect installed binary version
+  ansible.builtin.command: "{{ watchman_install_prefix }}/watchman --version"
+  register: watchman_installed
+  changed_when: false
+  failed_when: false
+  tags:
+    - watchman
 
-  - name: Watchman | Install build dependencies
-    apt: pkg="{{item}}" state="present"
-    when: watchman_present is failed
-    with_items:
-      - "libtool"
-      - "pkg-config"
-      - "autoconf"
-      - "python-dev"
-    become: yes
-    tags:
-        -watchman
+- name: Watchman | Set install-need fact (version drift triggers reinstall)
+  ansible.builtin.set_fact:
+    watchman_needs_install: "{{ watchman_installed.rc != 0 or (watchman_installed.stdout | trim) != watchman_binary_version }}"
+  changed_when: false
+  tags:
+    - watchman
 
-  - name: Watchman | Download distrubution
-    get_url: url="https://github.com/facebook/watchman/archive/v{{watchman_version}}.tar.gz"  dest=/tmp/watchman.tar.gz
-    when: watchman_present is failed
-    tags:
-        -watchman
+- name: Watchman | Install checksummed release package (Debian family)
+  when:
+    - watchman_needs_install | bool
+    - ansible_os_family == 'Debian'
+  block:
+    - name: Watchman | Download release .deb (sha256 pinned)
+      ansible.builtin.get_url:
+        url: "{{ watchman_release_url }}/watchman_v{{ watchman_version }}_amd64.deb"
+        dest: "{{ watchman_download_dir }}/watchman_v{{ watchman_version }}_amd64.deb"
+        checksum: "sha256:{{ watchman_deb_sha256 }}"
+        mode: "0644"
+      become: true
+      tags:
+        - watchman
 
-  - name: Watchman | Unpack distribution
-    unarchive: src=/tmp/watchman.tar.gz dest=/tmp copy=no
-    when: watchman_present is failed
-    tags:
-        -watchman
+    - name: Watchman | Install release .deb
+      ansible.builtin.apt:
+        deb: "{{ watchman_download_dir }}/watchman_v{{ watchman_version }}_amd64.deb"
+        state: present
+      become: true
+      tags:
+        - watchman
 
-  - name: Watchman |  Autogen
-    shell: ./autogen.sh
-    args:
-      chdir: "/tmp/watchman-{{watchman_version}}"
-    when: watchman_present is failed
-    tags:
-        -watchman
+    - name: Watchman | Clean up downloaded .deb (legacy cleanup flow kept)
+      ansible.builtin.file:
+        path: "{{ watchman_download_dir }}/watchman_v{{ watchman_version }}_amd64.deb"
+        state: absent
+      become: true
+      tags:
+        - watchman
 
-  - name: Watchman | Configure
-    shell: ./configure
-    args:
-      chdir: "/tmp/watchman-{{watchman_version}}"
-    when: watchman_present is failed
-    tags:
-        -watchman
+- name: Watchman | Guard unsupported platforms (EL / Alpine)
+  ansible.builtin.fail:
+    msg: >-
+      Watchman {{ watchman_version }} prebuilt binaries require glibc >= 2.39:
+      upstream builds on ubuntu-24.04 runners only, the .deb declares
+      libc6 (>= 2.39), and the published .rpm ships identical binaries
+      (same build ids). EL9 (glibc 2.34) and musl-based Alpine cannot run
+      them (runtime evidence: /tmp/opencode/sa-watchman in the migration
+      session docs), and a source build would require compiling Meta's
+      folly/fbthrift stack. See README section "Supported platforms".
+  when:
+    - watchman_needs_install | bool
+    - ansible_os_family in ['RedHat', 'Alpine']
+  tags:
+    - watchman
 
-  - name: Watchman | Make
-    shell: make
-    args:
-      chdir: "/tmp/watchman-{{watchman_version}}"
-    when: watchman_present is failed
-    tags:
-        -watchman
+- name: Watchman | Render systemd service unit
+  ansible.builtin.template:
+    src: watchman.service.j2
+    dest: /etc/systemd/system/watchman.service
+    mode: "0644"
+  become: true
+  notify: Restart watchman service
+  when: ansible_service_mgr == 'systemd'
+  tags:
+    - watchman
 
-  - name: Watchman | Make Install
-    shell: make install
-    args:
-      chdir: "/tmp/watchman-{{watchman_version}}"
-    when: watchman_present is failed
-    become: yes
-    tags:
-        -watchman
-
-  - name: Watchman | Cleanup
-    file: path={{item}} state=absent
-    with_items:
-      - "/tmp/watchman-{{watchman_version}}"
+- name: Watchman | Enable and start systemd service
+  ansible.builtin.systemd:
+    name: "{{ watchman_service_name }}"
+    enabled: true
+    state: started
+  become: true
+  when: ansible_service_mgr == 'systemd'
+  tags:
+    - watchman

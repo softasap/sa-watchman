@@ -1,3 +1,19 @@
 ---
-# defaults file for sa-watchman
-  watchman_version: 4.9.0
+# Watchman release to install (github.com/meta/watchman releases). Version
+# is the tag WITHOUT the leading "v" (URLs add it), matching the legacy
+# default style. Legacy default was 4.9.0 (2018, autotools source build);
+# the current line ships checksummed prebuilt packages instead. Bump
+# 4.9.0 -> 2026.12.28.00 (tag v2026.12.28.00) documented in README
+# (Supported platforms) and the migration report.
+watchman_version: "2026.12.28.00"
+# The binary reports its build timestamp, not the release tag:
+# `watchman --version` -> "20261226.174613.0" for tag v2026.12.28.00.
+watchman_binary_version: "20261226.174613.0"
+watchman_release_url: "https://github.com/meta/watchman/releases/download/v{{ watchman_version }}"
+# sha256 of the release asset, pinned per the sa-solr/softether precedent
+# (upstream publishes the digest on the release, role re-pins it).
+watchman_deb_sha256: "f124101d8e9e733635777736414499e2644fe778a0d384d5aa6eac32f34e6c83"
+watchman_download_dir: /tmp
+# System-service wiring (unit is rendered only when systemd is the init).
+watchman_service_name: watchman
+watchman_install_prefix: /usr/local/bin

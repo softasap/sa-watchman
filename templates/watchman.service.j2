@@ -1,0 +1,26 @@
+[Unit]
+Description=Watchman file watching service
+Documentation=https://facebook.github.io/watchman/
+After=network.target
+
+[Service]
+Type=simple
+ExecStart={{ watchman_install_prefix }}/watchman --foreground --server-encoding=json --pidfile=/run/watchman/watchman.pid --unix-listener-path=/run/watchman/watchman.sock --statefile=/var/lib/watchman/watchman-state.json --logfile=/var/log/watchman/watchman.log
+# systemd creates the runtime/state/log dirs with correct ownership so the
+# service never needs manual mkdir pre-steps.
+RuntimeDirectory=watchman
+RuntimeDirectoryMode=0755
+StateDirectory=watchman
+StateDirectoryMode=0755
+LogsDirectory=watchman
+LogsDirectoryMode=0755
+# Containerized systemd (geerlingguy molecule images) starts children at
+# nice 12, and watchman refuses to run above nice 0 ("running at a lower
+# than normal priority ... refusing to start") — pin Nice=0 so the unit is
+# portable between VMs (nice 0 default) and containers (nice 12 observed).
+Nice=0
+Restart=on-failure
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,2 +1,8 @@
 ---
-# handlers file for sa-watchman
+- name: Restart watchman service
+  ansible.builtin.systemd:
+    name: "{{ watchman_service_name }}"
+    state: restarted
+    daemon_reload: true
+  become: true
+  when: ansible_service_mgr == 'systemd'
