@@ -61,11 +61,6 @@ Variables
 | `watchman_service_name` | `watchman` | systemd unit name |
 | `watchman_install_prefix` | `/usr/local/bin` | binary prefix |
 
-Dropped legacy knob: `option_install_nodejs` (2026 boilerplate port) —
-dead in the legacy role (set only in the legacy `tests/test.yml`, never
-read by any task). The role installs the upstream watchman `.deb`; nodejs
-is not a role dependency.
-
 Using watchman against the system service
 -----------------------------------------
 
@@ -122,6 +117,11 @@ Please adjust the path accordingly.
 ```
 
 
+## Migration notes
+
+### From 1.1.0
+
+- `option_install_nodejs` — removed. Never read by any task (set only in the legacy `tests/test.yml`); the role installs the upstream watchman `.deb`.
 
 Copyright and license
 ---------------------
